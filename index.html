@@ -63,11 +63,12 @@
   <button class="pbtn more" data-k="z">Reset pose</button>
   <button class="pbtn more" data-k="[">Bag smaller</button>
   <button class="pbtn more" data-k="]">Bag bigger</button>
-  <button class="pbtn more wide" id="tonguebtn">Teach my tongue</button>
+  <button class="pbtn more wide" id="calbtn">Calibrate to my face</button>
 </div>
 <a id="dllink" hidden></a>
 <div id="help" class="box" hidden></div>
 
+<script>window.PBM_DEFAULTS = { lite: /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) };</script>
 <script type="module">
 // ---------- settings (URL params win, then saved settings) ----------
 const P = new URLSearchParams(location.search);
@@ -814,7 +815,7 @@ async function init3D() {
   map.colorSpace = THREE.SRGBColorSpace;
   for (const t of [map, normalMap]) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = renderer.capabilities.getMaxAnisotropy(); t.repeat.set(1.3, 1.3); }
   // head-sized bag: wide and deep enough for a head, open end at the neck
-  const bag = buildRealBag(THREE, { textures: { map, normalMap }, W: 1, D: 0.64, H: 1.22, G: 0.12, dents: parseFloat(P.get('dents') || '2.4'), crumple: 0.7, seed: 21, rows: 110, perTooth: 9, mouthY: 0.85 });
+  const bag = buildRealBag(THREE, { textures: { map, normalMap }, W: 1, D: 0.64, H: 1.22, G: 0.12, dents: parseFloat(P.get('dents') || '2.4'), crumple: 0.7, seed: 21, rows: DEF.lite ? 64 : 110, perTooth: DEF.lite ? 6 : 9, mouthY: 0.85 });
   deformer = bag.userData.deform; window.__pbmDeform = deformer;
   bag.rotation.z = Math.PI;      // flip it: folded base on top of the head, torn edge at the neck
   bag.scale.set(1.24, 1.42, 1.24);   // about 1.3x a head wide, tall enough to sit on the shoulders
@@ -934,7 +935,7 @@ function draw3D(pts, matrix, alpha = 1, deferRender = false) {
     // nodding pose) and is then learned slowly from moments when the head is still. Without a manual reset (Z) it stays
     // within a normal range, so holding a tilt or a phone-look never turns into the new "normal".
     if (motion.recal) { motion.n = { p: e.x, r: e.z, y: e.y, age: 0, manual: true }; motion.recal = false; }
-    else if (!motion.n) motion.n = { p: 0, r: 0, y: 0, age: 0, manual: false };
+    else if (!motion.n) motion.n = calib ? { ...calib.pose, age: 99, manual: true } : { p: 0, r: 0, y: 0, age: 0, manual: false };
     else {
       motion.n.age += Math.min(dt, 0.1);
       const still = Math.hypot(...motion.w) < 0.6;
@@ -945,7 +946,7 @@ function draw3D(pts, matrix, alpha = 1, deferRender = false) {
         motion.n.p = cl(motion.n.p, 0.21); motion.n.r = cl(motion.n.r, 0.09); motion.n.y = cl(motion.n.y, 0.26);
       }
     }
-    motion.pitch = e.x - motion.n.p; motion.roll = e.z - motion.n.r; motion.yawRel = e.y - motion.n.y; motion.yaw = e.y; window.__pbmPose = { ex: e.x, ey: e.y, ez: e.z, a2d: pose ? pose.a : 0, np: motion.n.p, nr: motion.n.r };
+    motion.pitch = e.x - motion.n.p; motion.roll = e.z - motion.n.r; motion.yawRel = e.y - motion.n.y; motion.yaw = e.y; motion.eRaw = { x: e.x, y: e.y, z: e.z }; window.__pbmPose = { ex: e.x, ey: e.y, ez: e.z, a2d: pose ? pose.a : 0, np: motion.n.p, nr: motion.n.r };
     if (!qSm.q) qSm.q = q.clone();
     else { const ang = qSm.q.angleTo(q), sp = ang / Math.max(0.001, frameDt); qSm.q.slerp(q, euroA(2 + 1.6 * sp, frameDt)); }
   }
@@ -1087,6 +1088,7 @@ const mouthRest = { w: 0 };
 const mouthState = { cur: 'line', cand: 'line', hold: 0 };
 const bsRest = {};
 const browRest = { v: null, age: 0 };
+const browSm = [[0, 0, 0], [0, 0, 0]];
 // measure how bright each eye is in the camera and lift it to a steady level, so eyes read even in a dim room
 const eyeMeter = document.createElement('canvas'); eyeMeter.width = 16; eyeMeter.height = 8;
 const eyeMeterCtx = eyeMeter.getContext('2d', { willReadFrequently: true });
@@ -1215,7 +1217,7 @@ let shadeTick = 0;
 // eyelids. Blinks, squints and wide eyes all happen behind the paper.
 const holeRest = { wr: 0, or: 0 };
 function holeShape(spec, zoom) {
-  const W = holeRest.wr * spec.s, orr = holeRest.or || 0.3;
+  const W = (holeRest.wr || spec.w / spec.s) * spec.s, orr = holeRest.or || 0.3;
   const rx = W * (spec.glasses ? 0.74 : 0.8) * Math.min(1.2, zoom ** 0.35);
   const ry = W * clamp(0.85 * orr * zoom, 0.3, spec.glasses ? 0.42 : 0.5);
   const R = [];
@@ -1259,6 +1261,7 @@ function renderEye(i, spec, c, mu, mv, zoom) {
       const k = y * bw + x; Ls[k] = Math.max(0, L[k] + sharp * (L[k] - s / m));
     }
   }
+  let medL = 0; if (calRun) { const tmp = Array.from(L.filter((_, q) => q % 3 === 0)); medL = median(tmp); }
   const g = spec.gain, roll = 0.3, satK = clamp(1.05 - (spec.gain - 1) * 0.35, 0.55, 1.05), cx = bw / 2, cy = bh / 2, cosA = Math.cos(-spec.ang), sinA = Math.sin(-spec.ang);
   for (let k = 0, p = 0; k < n; k++, p += 4) {
     const x0 = L[k], xs = Ls[k] * g;
@@ -1270,7 +1273,13 @@ function renderEye(i, spec, c, mu, mv, zoom) {
     // very dark, colorless pixels out near the rim are glasses frames: let them read as the inside of the bag
     const px = (k % bw) - cx, py = ((k / bw) | 0) - cy, u = px * cosA - py * sinA, v = px * sinA + py * cosA;
     const rn = Math.hypot(u / Math.max(1, mu), v / Math.max(1, mv));
-    if (rn > 0.6 && y < 0.2) {
+    if (calRun?.hold === 'relaxed' || calRun?.hold === 'closed') {
+      const q = frameCell(u, v, spec.wH * zoom);
+      if (q >= 0) { const mx = Math.max(d[p], d[p + 1], d[p + 2]), mn = Math.min(d[p], d[p + 1], d[p + 2]), sat = mx > 1 ? (mx - mn) / mx : 0;
+        const dark = x0 < medL * 0.5 && sat < 0.35 ? 1 : 0, acc = calRun.eyeAcc[i][calRun.hold === 'relaxed' ? 'rel' : 'cls']; acc[q * 2] += dark; acc[q * 2 + 1] += 1; }
+    }
+    if (calib?.glasses && isFrame(i, frameCell(u, v, spec.wH * zoom))) { r = 22; gg = 13; b = 7; }
+    else if (rn > 0.6 && y < 0.2) {
       const mx = Math.max(r, gg, b), mn = Math.min(r, gg, b), sat = mx > 1 ? (mx - mn) / mx : 0;
       if (sat < 0.3) { const a = smoothstep(0.6, 0.8, rn) * 0.85; r += (22 - r) * a; gg += (13 - gg) * a; b += (7 - b) * a; }
     }
@@ -1314,6 +1323,11 @@ function drawEyeHolesInner(specs, warp) {
     const Rn = shapes[near];
     shapes[far] = shapes[far].map((r, k) => { const km = (HOLE_N - k) % HOLE_N; return r + (Rn[(km + HOLE_N / 2) % HOLE_N] - r) * rep; });
   }
+  // calibrated with glasses: pull each hole's edge in wherever it would cross your frames
+  if (calib?.glasses) specs.forEach((sp, i) => { const unit = sp.wH * zoom;
+    shapes[i] = shapes[i].map((r, k) => { const t = k / HOLE_N * Math.PI * 2 - Math.PI, ct = Math.cos(t), st = Math.sin(t);
+      for (let rr = r * 0.35; rr <= r; rr += Math.max(1, r * 0.04)) if (isFrame(i, frameCell(ct * rr, st * rr, unit))) return Math.max(r * 0.45, rr * 0.92);
+      return r; }); });
   const out = specs.map((sp, i) => {
     const c = warp ? warp(sp.c) : sp.c;
     const { path, mu, mv } = holePath(c, sp.su, sp.sv, shapes[i], sp.seed);
@@ -1462,6 +1476,90 @@ function drawTongue(base, su, sv, s, lw) {
   ctx.fillStyle = '#e46c79'; ctx.fill(smoothPath(outline, true));   // just a solid pink tongue
 }
 
+// ---------- calibrate to one face ----------
+// About 30 seconds of prompted faces (with your glasses on if you wear them). It learns your resting face, how far YOUR
+// brows, mouth and eyes actually move (glasses frames hold the brow tracking back, so a scowl reads weaker), and where your
+// frames sit around your eyes, so the eye holes can be cut to fit inside your lenses. Saved in this browser.
+const CAL_STEPS = [
+  { id: 'relaxed', say: 'Look at the camera with a relaxed face' },
+  { id: 'browsUp', say: 'Raise your eyebrows as high as you can' },
+  { id: 'scowl', say: 'Scowl: push your eyebrows down hard' },
+  { id: 'smile', say: 'Big smile' },
+  { id: 'open', say: 'Open your mouth wide' },
+  { id: 'ooh', say: 'Say "ooh" and push your lips out' },
+  { id: 'closed', say: 'Close your eyes (keep your head still)' },
+];
+const CAL_READY = 1.3, CAL_HOLD = 2.6, GRID = 24, GSPAN = 1.25;   // eye map covers +-1.25 eye-widths
+let calib = null, calRun = null;
+try { const c = JSON.parse(localStorage.getItem('pbm_calib') || 'null'); if (c && c.v === 2) calib = c; } catch {}
+const pctl = (a, q) => { if (!a.length) return 0; const b = a.slice().sort((x, y) => x - y); return b[Math.min(b.length - 1, Math.floor(q * b.length))]; };
+const median = a => pctl(a, 0.5);
+function startCalibration() {
+  calRun = { t0: clock() / 1000, step: -1, frames: CAL_STEPS.map(() => []), eyeAcc: [0, 1].map(() => ({ rel: new Float32Array(GRID * GRID * 2), cls: new Float32Array(GRID * GRID * 2) })) };
+  calib = null; applyCalib();
+}
+// called once per frame from frame()
+function calibStep(sample) {
+  if (!calRun) return;
+  const t = clock() / 1000 - calRun.t0, per = CAL_READY + CAL_HOLD, k = Math.floor(t / per), inStep = t - k * per;
+  if (k >= CAL_STEPS.length) { finishCalibration(); return; }
+  if (k !== calRun.step) calRun.step = k;
+  const hold = inStep >= CAL_READY;
+  setStatus(`Calibrating ${k + 1}/${CAL_STEPS.length}: ${CAL_STEPS[k].say}${hold ? '  ●' : '...'}`);
+  calRun.hold = hold ? CAL_STEPS[k].id : null;
+  if (hold) calRun.frames[k].push(sample);
+}
+function finishCalibration() {
+  const F = calRun.frames, by = id => F[CAL_STEPS.findIndex(s => s.id === id)];
+  const rel = by('relaxed');
+  if (rel.length < 8) { calRun = null; flash('Calibration: face not seen, try again'); return; }
+  const names = Object.keys(rel[0].bs);
+  const rest = {}, top = {};
+  for (const n of names) rest[n] = median(rel.map(f => f.bs[n] || 0));
+  const peakIn = (id, n) => pctl((by(id) || []).map(f => f.bs[n] || 0), 0.85);
+  const want = { browInnerUp: 'browsUp', browOuterUpLeft: 'browsUp', browOuterUpRight: 'browsUp', browDownLeft: 'scowl', browDownRight: 'scowl',
+    mouthSmileLeft: 'smile', mouthSmileRight: 'smile', jawOpen: 'open', mouthFunnel: 'ooh', mouthPucker: 'ooh', eyeBlinkLeft: 'closed', eyeBlinkRight: 'closed' };
+  for (const n of names) {
+    const all = F.flat().map(f => f.bs[n] || 0);
+    let t = want[n] ? peakIn(want[n], n) : pctl(all, 0.97);
+    if (t - rest[n] < 0.12) t = Math.max(t, rest[n] + (want[n] ? 0.35 : 0.5));   // that face barely registered: don't amplify noise
+    top[n] = Math.min(1, t);
+  }
+  // brow landmark heights: resting shape and how far they actually travel up and down
+  const avgPerps = fr => fr.length ? fr[0].brow.map((b, bi) => b.map((_, j) => median(fr.map(f => f.brow[bi][j])))) : null;
+  const browRel = avgPerps(rel), browUp = avgPerps(by('browsUp')), browDn = avgPerps(by('scowl'));
+  const meanShift = (A, B) => A && B ? median(A.flat().map((v, i) => v - B.flat()[i])) : 0;
+  const upTravel = Math.max(0.005, -meanShift(browUp, browRel)), dnTravel = Math.max(0.005, meanShift(browDn, browRel));
+  const c = { v: 2, rest, top, browRest: browRel, upTravel, dnTravel,
+    eyeOpen: rel[0].eyeOpen.map((_, i) => median(rel.map(f => f.eyeOpen[i]))),
+    holeWr: median(rel.map(f => f.wr)), mouthW: median(rel.map(f => f.mw)),
+    mouthCurv: rel[0].curv.map((_, j) => median(rel.map(f => f.curv[j]))),
+    pose: { p: median(rel.map(f => f.pose[0])), r: median(rel.map(f => f.pose[1])), y: median(rel.map(f => f.pose[2])) } };
+  // glasses frames: cells of the eye map that stay dark both with eyes open and closed (pupils vanish when the eyes close)
+  c.frame = calRun.eyeAcc.map(acc => { const m = new Uint8Array(GRID * GRID); let n = 0;
+    for (let q = 0; q < GRID * GRID; q++) { const ro = acc.rel[q * 2 + 1] ? acc.rel[q * 2] / acc.rel[q * 2 + 1] : 0, co = acc.cls[q * 2 + 1] ? acc.cls[q * 2] / acc.cls[q * 2 + 1] : 0;
+      if (ro > 0.6 && co > 0.6) { m[q] = 1; n++; } }
+    return { m: Array.from(m), n }; });
+  c.glasses = c.frame.some(f => f.n >= 4);
+  calib = c; calRun = null;
+  try { localStorage.setItem('pbm_calib', JSON.stringify(calib)); } catch {}
+  applyCalib();
+  flash(calib.glasses ? 'Calibrated to your face (glasses found, eye holes fit to your lenses)' : 'Calibrated to your face');
+}
+function applyCalib() {
+  for (const k in bsRest) delete bsRest[k];
+  if (calib) {   // can run in the middle of a frame, so set real values rather than clearing them
+    browRest.v = calib.browRest.map(r => r.slice()); mouthRest.curv = calib.mouthCurv.slice(); mouthRest.w = calib.mouthW; holeRest.wr = calib.holeWr;
+    [0, 1].forEach(i => { if (eyeOpen[i]) eyeOpen[i].rest = calib.eyeOpen[i]; });
+    motion.n = { ...calib.pose, age: 99, manual: true };
+  } else { browRest.v = null; mouthRest.curv = null; mouthRest.w = 0; holeRest.wr = 0; eyeOpen[0] = eyeOpen[1] = null; }
+}
+function forgetCalibration() { calib = null; try { localStorage.removeItem('pbm_calib'); } catch {} applyCalib(); flash('Calibration cleared'); }
+// eye-map cell for a point given in the eye's own frame, in pixels of the magnified buffer
+const frameCell = (u, v, unit) => { const gx = Math.floor((u / unit / GSPAN + 1) / 2 * GRID), gy = Math.floor((v / unit / GSPAN + 1) / 2 * GRID); return gx < 0 || gy < 0 || gx >= GRID || gy >= GRID ? -1 : gy * GRID + gx; };
+const isFrame = (i, q) => q >= 0 && calib?.frame?.[i]?.m[q] === 1;
+window.__pbmCalib = { start: () => startCalibration(), forget: forgetCalibration, get: () => calib, set: (c) => { calib = c; applyCalib(); } };
+
 function frame(pts, bs, matrix) {
   const outerCtx = ctx;
   { const t = clock() / 1000; frameDt = lastFrameT ? Math.min(0.2, Math.max(0.001, t - lastFrameT)) : 1 / 30; lastFrameT = t; }
@@ -1502,11 +1600,13 @@ function frame(pts, bs, matrix) {
   const B = (name) => bs[name] || 0;
   // each blendshape relative to this person's resting face: drops toward a lower reading quickly, rises only slowly,
   // so a naturally smiley or frowny resting face reads as neutral
-  for (const k in bs) {
+  if (!calib) for (const k in bs) {
     const v = bs[k], r = bsRest[k];
     bsRest[k] = r === undefined ? v : r + (v - r) * Math.min(1, frameDt / (v < r ? 1.5 : 40));
   }
-  const Bx = (name) => { const v = bs[name] || 0, r = bsRest[name] || 0; return clamp((v - r) / Math.max(0.25, 1 - r), 0, 1); };
+  const Bx = calib
+    ? (name) => { const v = bs[name] || 0, r = calib.rest[name] ?? 0, t = calib.top[name] ?? 1; return clamp(((v - r) / Math.max(0.08, t - r) - 0.08) / 0.92, 0, 1); }   // 0 = your resting face, 1 = your own biggest version
+    : (name) => { const v = bs[name] || 0, r = bsRest[name] || 0; return clamp((v - r) / Math.max(0.25, 1 - r), 0, 1); };
   const su = { x: Math.cos(pose.a), y: Math.sin(pose.a) }, sv = { x: -Math.sin(pose.a), y: Math.cos(pose.a) };
   const eyeCenters = [], eyeSpecs = [], eyeExt = [];
   if (cfg.eyes === 'real') measureSkin(pts);
@@ -1523,10 +1623,10 @@ function frame(pts, bs, matrix) {
     if (cfg.eyes === 'real') {
       // how open this eye is compared with its usual resting openness -> the hole widens and narrows with it, exaggerated
       const openNow = dist(pts[e.lids[0]], pts[e.lids[1]]) / (raw.w || 1);
-      const es = eyeOpen[i] || (eyeOpen[i] = { now: openNow, rest: openNow });
+      const es = eyeOpen[i] || (eyeOpen[i] = { now: openNow, rest: calib ? calib.eyeOpen[i] : openNow });
       const kNow = Math.min(1, frameDt * 18), kRest = Math.min(1, frameDt / 8);
       es.now += (openNow - es.now) * kNow;
-      if (es.now > es.rest * 0.6) es.rest += (es.now - es.rest) * kRest;      // learn the resting openness, ignoring blinks
+      if (!calib && es.now > es.rest * 0.6) es.rest += (es.now - es.rest) * kRest;      // learn the resting openness, ignoring blinks
       const ratio = es.now / Math.max(0.05, es.rest);
       const openF = Math.max(0.16, Math.min(1.75, 0.3 + 0.7 * Math.pow(ratio, 1.6)));
       const ec = { x: (pts[e.corners[0]].x + pts[e.corners[1]].x) / 2, y: (pts[e.corners[0]].y + pts[e.corners[1]].y) / 2 };
@@ -1565,9 +1665,9 @@ function frame(pts, bs, matrix) {
     eyeSpecs.forEach(sp => sp.wH = 0.5 * (sp.w + wH));
     {
       const wr = Math.max(eyeSpecs[0].w, eyeSpecs[1].w) / s, orr = (eyeSpecs[0].restOpen + eyeSpecs[1].restOpen) / 2;
-      if (!holeRest.wr) { holeRest.wr = wr; holeRest.or = orr; }
+      if (!holeRest.wr) { holeRest.wr = calib ? calib.holeWr : wr; holeRest.or = orr; }
       const k = Math.min(1, frameDt / 4);
-      holeRest.wr += (wr - holeRest.wr) * k; holeRest.or += (orr - holeRest.or) * k;
+      if (!calib) { holeRest.wr += (wr - holeRest.wr) * k; holeRest.or += (orr - holeRest.or) * k; }
     }
     eyeSpecs.forEach((sp, i) => { const R = holeShape(sp, cfg.eyeZoom); let rx = 0, ry = 0;
       R.forEach((r, k) => { const t = k / HOLE_N * Math.PI * 2 - Math.PI; rx = Math.max(rx, Math.abs(Math.cos(t)) * r * 1.1); ry = Math.max(ry, -Math.sin(t) * r * 1.1); });
@@ -1602,10 +1702,10 @@ function frame(pts, bs, matrix) {
     const ec = eyeCenters[b.eye];
     return b.pairs.map(([i1, i2]) => { const p = mid(pts[i1], pts[i2]), rel = { x: p.x - ec.x, y: p.y - ec.y }; return { along: dot(rel, su), perp: dot(rel, sv) * 1.35 - lift * s }; });
   });
-  if (!browRest.v) browRest.v = rawPerps.map(r => r.map(q => q.perp / s));
+  if (!browRest.v) browRest.v = calib ? calib.browRest.map(r => r.slice()) : rawPerps.map(r => r.map(q => q.perp / s));
   {
     const calm = Bx('browDownLeft') < 0.2 && Bx('browDownRight') < 0.2 && Bx('browInnerUp') < 0.2 && Bx('browOuterUpLeft') < 0.2;
-    if (calm) { const k = Math.min(1, frameDt / (browRest.age < 3 ? 0.6 : 10)); browRest.v = browRest.v.map((r, bi) => r.map((v, j) => v + (rawPerps[bi][j].perp / s - v) * k)); }
+    if (calm && !calib) { const k = Math.min(1, frameDt / (browRest.age < 3 ? 0.6 : 10)); browRest.v = browRest.v.map((r, bi) => r.map((v, j) => v + (rawPerps[bi][j].perp / s - v) * k)); }
     browRest.age = (browRest.age || 0) + frameDt;
   }
   // when the head is turned well away, the far brow is foreshortened into a hook: draw it as a mirror of the near one
@@ -1614,11 +1714,19 @@ function frame(pts, bs, matrix) {
   const browPts = BROWS.map((b, bi) => {
     const n = b.pairs.length, rest = browRest.v[bi], restMean = rest.reduce((a, v) => a + v, 0) / n;
     // looking down lowers the lids and fools the tracker into a frown; only trust brow-down when the head isn't nodding down
-    const down = Math.max(0, (Bx('browDown' + b.side) - 0.15) / 0.85) * (1 - 0.75 * smoothstep(0.05, 0.3, motion.pitch || 0)), innerUp = Bx('browInnerUp'), outerUp = Bx('browOuterUp' + b.side);
+    const dz0 = calib ? 0.08 : 0.15;
+    let down = Math.max(0, (Bx('browDown' + b.side) - dz0) / (1 - dz0)) * (1 - 0.75 * smoothstep(0.05, 0.3, motion.pitch || 0)), innerUp = Bx('browInnerUp'), outerUp = Bx('browOuterUp' + b.side);
+    if (calib) {
+      down = Math.min(1, down * 1.25); innerUp = Math.min(1, innerUp * 1.2); outerUp = Math.min(1, outerUp * 1.2);
+    }
+    // glasses make these readings jittery: smooth them a little (about 80 ms)
+    { const S = browSm[bi], k = Math.min(1, frameDt / (calib?.glasses ? 0.08 : 0.04)); S[0] += (down - S[0]) * k; S[1] += (innerUp - S[1]) * k; S[2] += (outerUp - S[2]) * k; [down, innerUp, outerUp] = S; }
+    // with calibration, the raw landmark wobble counts for less (frames pin it) unless your brows really travel
+    const lmGain = calib ? clamp(0.04 / Math.max(0.01, (calib.upTravel + calib.dnTravel) / 2), 0.3, 1.15) * 0.6 : 1.15;
     return rawPerps[bi].map((q, k) => {
       const wi = k / (n - 1);                                  // 0 outer .. 1 inner
       const arch = -0.034 * Math.sin(Math.PI * (0.08 + 0.84 * wi)) + 0.008;
-      let perp = s * (restMean + arch) + (q.perp - rest[k] * s) * 1.15;
+      let perp = s * (restMean + arch) + (q.perp - rest[k] * s) * lmGain;
       perp += s * (down * (0.075 * wi ** 1.2 - 0.025 * (1 - wi)) - innerUp * (0.07 * wi - 0.012 * (1 - wi)) - outerUp * 0.05);
       const along = q.along * (1 - 0.1 * down * wi);
       return { along, perp };
@@ -1642,7 +1750,6 @@ function frame(pts, bs, matrix) {
   // ----- mouth -----
   const m0 = mid(pts[13], pts[14]);
   mouthScreen = m0;
-  lastPtsForTongue = pts; tongueStep(pts);
   const smile = (Bx('mouthSmileLeft') + Bx('mouthSmileRight')) / 2;
   const frown = (Bx('mouthFrownLeft') + Bx('mouthFrownRight')) / 2;
   const openAmt = dist(pts[13], pts[14]) / s;
@@ -1652,13 +1759,13 @@ function frame(pts, bs, matrix) {
   const rolledIn = Bx('mouthRollLower') > 0.3 || Bx('mouthShrugLower') > 0.3 || Bx('mouthClose') > 0.25;
   // an "O" also pulls the corners in: the mouth gets clearly narrower than its usual width, and nobody's smiling
   const mw = dist(pts[61], pts[291]) / s / Math.max(0.4, Math.cos(motion.yaw || 0) ** 1.6);   // a turned head makes the mouth look narrower; undo that
-  if (!mouthRest.w) mouthRest.w = mw;
+  if (!mouthRest.w) mouthRest.w = calib ? calib.mouthW : mw;
   const narrow = mw / mouthRest.w;
   window.__pbmLast.narrow = narrow; window.__pbmLast.yaw = motion.yaw;
   const smiling = smile > 0.25;
   const turned = Math.abs(motion.yaw || 0) > 0.5;   // side-on, the tracker misreads a plain mouth as puckered
   const funnel = Bx('mouthFunnel'), pucker = turned ? 0 : Bx('mouthPucker');
-  if (Math.max(funnel, pucker) < 0.2) mouthRest.w += (mw - mouthRest.w) * Math.min(1, frameDt / 6);   // learn the usual width from ordinary frames
+  if (!calib && Math.max(funnel, pucker) < 0.2) mouthRest.w += (mw - mouthRest.w) * Math.min(1, frameDt / 6);   // learn the usual width from ordinary frames
   const pitchTrust = 1 - 0.9 * smoothstep(0.08, 0.3, Math.abs(motion.pitch || 0));   // big nods make the tracker see frowns/pouts that aren't there
   const pout = Math.min(1, Math.max(0, Bx('mouthShrugLower') - 0.15) * 1.6 + Math.max(0, Bx('mouthRollLower') - 0.3) * 0.8 + pucker * (rolledIn ? 0.25 : 0));
   const X = (i) => {
@@ -1673,8 +1780,8 @@ function frame(pts, bs, matrix) {
   const ca = topLine[0], cb = topLine[topLine.length - 1], chordLen = dist(ca, cb) || 1;
   const nrm = { x: -(cb.y - ca.y) / chordLen, y: (cb.x - ca.x) / chordLen };
   const curv = topLine.map((p, k) => { const t = k / (topLine.length - 1); const q = { x: ca.x + (cb.x - ca.x) * t, y: ca.y + (cb.y - ca.y) * t }; return dot({ x: p.x - q.x, y: p.y - q.y }, nrm) / s; });
-  if (!mouthRest.curv) mouthRest.curv = curv.slice();
-  if (openAmt < 0.015 && smile < 0.25 && frown < 0.25 && pout < 0.2) {
+  if (!mouthRest.curv) mouthRest.curv = calib ? calib.mouthCurv.slice() : curv.slice();
+  if (!calib && openAmt < 0.015 && smile < 0.25 && frown < 0.25 && pout < 0.2) {
     const k = Math.min(1, frameDt / (mouthRest.age < 3 ? 0.6 : 8));
     mouthRest.curv = mouthRest.curv.map((c, j) => c + (curv[j] - c) * k);
   }
@@ -1691,7 +1798,7 @@ function frame(pts, bs, matrix) {
   else ms.hold = 0;
   const mode = ms.cur;
   const mInk = '#2a0e09';
-  if (tongue.on) {
+  if (false) {
     // tongue out: an open mouth (at least a little) with the tongue hanging out over the lower lip
     const ring = LIP_INNER_RING.map(X);
     if (openAmt > 0.03) { const path = smoothPath(ring, true); ctx.fillStyle = mInk; ctx.fill(path); marker(ring, true, lw, 200); }
@@ -1759,6 +1866,8 @@ function frame(pts, bs, matrix) {
     }
     marker(line, false, lw * (1 + 0.35 * pout), 200);
   }
+    if (calRun) calibStep({ bs: { ...bs }, brow: rawPerps.map(r => r.map(q => q.perp / s)), eyeOpen: [eyeOpen[0]?.now ?? 0.3, eyeOpen[1]?.now ?? 0.3],
+      wr: eyeSpecs.length === 2 ? Math.max(eyeSpecs[0].w, eyeSpecs[1].w) / s : (holeRest.wr || 0.2), mw, curv, pose: [motion.eRaw?.x || 0, motion.eRaw?.z || 0, motion.eRaw?.y || 0] });
   } finally { ctx = outerCtx; }
   if (inkMode) {
     if (bagReady) render3D();
@@ -1778,7 +1887,7 @@ async function useVideoFile(file) {
   try { await video.play(); } catch { video.muted = true; await video.play(); }
   await new Promise(r => video.readyState >= 1 ? r() : video.addEventListener('loadedmetadata', r, { once: true }));
   canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-  cfg.mirror = false; pose = null; eyeSm[0] = eyeSm[1] = null; eyeOpen[0] = eyeOpen[1] = null; mouthRest.w = 0; mouthRest.curv = null; mouthRest.age = 0; browRest.v = null; browRest.age = 0; holeRest.wr = 0; holeRest.or = 0; for (const k in bsRest) delete bsRest[k]; lastFrameT = 0; qSm.q = null; Object.assign(motion, { q: null, t: 0, n: null, fx: null, fy: null });
+  cfg.mirror = false; pose = null; eyeSm[0] = eyeSm[1] = null; eyeOpen[0] = eyeOpen[1] = null; mouthRest.w = 0; mouthRest.curv = null; mouthRest.age = 0; browRest.v = null; browRest.age = 0; holeRest.wr = 0; holeRest.or = 0; for (const k in bsRest) delete bsRest[k]; calRun = null; lastFrameT = 0; qSm.q = null; Object.assign(motion, { q: null, t: 0, n: null, fx: null, fy: null });
   if (deformer) deformer.reset();
   document.getElementById('bench')?.setAttribute('hidden', '');
   document.getElementById('benchbar')?.removeAttribute('hidden');
@@ -1787,7 +1896,7 @@ async function useVideoFile(file) {
 window.useVideoFile = useVideoFile;
 async function startCam() {
   if (stream) stream.getTracks().forEach(t => t.stop());
-  const c = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 }, facingMode: liveFacing };
+  const c = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 }, facingMode: liveFacing };
   if (false) {
     const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
     const m = devs.find(d => d.label && d.label.toLowerCase().includes(cfg.cam.toLowerCase()));
@@ -1828,8 +1937,8 @@ addEventListener('keydown', (e) => {
   else if (k === 'v') { const z = [1, 1.2, 1.4, 1.6]; cfg.eyeZoom = z[(z.indexOf(cfg.eyeZoom) + 1) % z.length] || 1.4; flash('Eye size: ' + cfg.eyeZoom + 'x'); }
   else if (k === 'g') { const o = ['off', 'fit', 'draw']; cfg.glasses = o[(o.indexOf(cfg.glasses) + 1) % 3]; flash({ off: 'Glasses: off', fit: 'Glasses: holes fit inside your lenses', draw: 'Glasses: drawn on the bag' }[cfg.glasses]); }
   else if (k === 'z') { motion.recal = true; flash('Resting head position set'); return; }
-  else if (k === 't') { startTongueCal(); return; }
-  else if (k === 'y') { if (tongue.model) { tongue.model = null; try { localStorage.removeItem('pbm_tongue'); } catch {} flash('Tongue: forgotten (press T to teach it again)'); } return; }
+  else if (k === 'k') { startCalibration(); return; }
+  else if (k === 'j') { forgetCalibration(); return; }
   else if (k === 'x') { cfg.squash = !cfg.squash; flash('Squash and stretch: ' + (cfg.squash ? 'on' : 'off')); }
   else if (k === 'n') { if (deformer) deformer.reset(); flash('Fresh bag'); return; }
   else if (k === ',' || k === '.') { cfg.tilt += k === ',' ? -2 : 2; flash('3D tilt: ' + cfg.tilt + '°'); }
@@ -1861,8 +1970,10 @@ async function main() {
     minFaceDetectionConfidence: 0.35, minFacePresenceConfidence: 0.35, minTrackingConfidence: 0.35,
   });
   let lm;
-  const want = P.get('delegate') || 'CPU';
-  try { lm = await make(want); } catch { lm = await make('CPU'); }
+  // phones: run the face tracker on the graphics chip (much faster); fall back to the processor if that doesn't work there
+  let delegate = P.get('delegate') || (DEF.lite ? 'GPU' : 'CPU');
+  try { lm = await make(delegate); } catch { delegate = 'CPU'; lm = await make('CPU'); }
+  let everFace = false, gpuCheckFrom = 0;
 
   // bag photo: ?bag=..., then bag.png / bag.jpg next to this file, then one dropped earlier
   const bagSrc = P.get('bag');
@@ -1896,6 +2007,10 @@ async function main() {
     const now = clock();
     if (force || video.currentTime !== lastT) {
       lastT = video.currentTime;
+      if (delegate === 'GPU' && !everFace) {
+        if (!gpuCheckFrom) gpuCheckFrom = now;
+        else if (now - gpuCheckFrom > 4000) { delegate = 'CPU'; gpuCheckFrom = 0; make('CPU').then(m => { lm = m; }); }   // GPU tracker found nothing for 4 s: switch
+      }
       const TT = performance.now(); try { result = lm.detectForVideo(grabFrame(), now); window.__pbm = { result, vw: video.videoWidth, vh: video.videoHeight }; } catch (e) { window.__pbmErr = String(e); } prof('detect', TT);
     }
     boil = Math.floor(now / 100);
@@ -1907,7 +2022,7 @@ async function main() {
     let face = null, cats = null, mat = null, alpha = 1;
     if (live) {
       face = live; cats = result.faceBlendshapes?.[0]?.categories || []; mat = result.facialTransformationMatrixes?.[0];
-      lastFace = { face, cats, mat }; lastSeen = now;
+      lastFace = { face, cats, mat }; lastSeen = now; everFace = true;
       if (lastGood.width !== snap.width || lastGood.height !== snap.height) { lastGood.width = snap.width; lastGood.height = snap.height; }
       lastGoodCtx.drawImage(snap, 0, 0);
     } else if (lastFace && pose && now - lastSeen < 2000) {
@@ -1955,7 +2070,7 @@ main().catch(err => setStatus('Error: ' + (err?.message || err)));
     pose = null; eyeSm[0] = eyeSm[1] = null; motion.n = null;
     try { await startCam(); } catch { flash("Couldn't switch cameras"); }
   });
-  document.getElementById('tonguebtn').addEventListener('click', () => { bar.classList.add('min'); document.getElementById('morebtn').textContent = 'More'; startTongueCal(); });
+  document.getElementById('calbtn').addEventListener('click', () => { bar.classList.add('min'); document.getElementById('morebtn').textContent = 'More'; startCalibration(); });
   // record what's on screen and save it as a video
   const recbtn = document.getElementById('recbtn'); let rec = null, chunks = [];
   const mime = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
